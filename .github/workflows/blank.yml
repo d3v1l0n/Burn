@@ -3,131 +3,142 @@ name: npm download pump
 
 on:
   schedule:
-    - cron: "17 */3 * * *"
+    - cron: "7 */4 * * *"
   workflow_dispatch:
     inputs:
-      force:
-        description: "Skip the dice roll"
-        type: boolean
-        default: true
+      max_per_run:
+        description: "Per-run cap"
+        default: "900"
 
-permissions: {}
+permissions:
+  contents: write
 
 concurrency:
   group: npm-downloads
   cancel-in-progress: false
 
 jobs:
-  plan:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      run: ${{ steps.roll.outputs.run }}
-      matrix: ${{ steps.roll.outputs.matrix }}
-      total: ${{ steps.roll.outputs.total }}
-    steps:
-      - id: roll
-        shell: bash
-        run: |
-          set -eu
-
-          # 1. random cadence: skip ~35% of ticks so runs cluster irregularly
-          if [ "${{ inputs.force }}" != "true" ] && [ $(( RANDOM % 100 )) -lt 35 ]; then
-            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          echo "run=true" >> "$GITHUB_OUTPUT"
-
-          # 2. base volume, skewed low; weekends get a 40% haircut
-          base=$(( 150 + RANDOM % 600 ))
-          dow=$(date -u +%u)
-          if [ "$dow" -ge 6 ]; then base=$(( base * 6 / 10 )); fi
-          # 3. per-run noise on top, so no two runs match
-          total=$(( base + RANDOM % 120 - 60 )); [ "$total" -lt 80 ] && total=80
-
-          # 4. random shard count 2-10, random unequal split
-          shards=$(( 2 + RANDOM % 9 ))
-          weights=(); sum=0
-          for i in $(seq 1 "$shards"); do
-            w=$(( 40 + RANDOM % 160 )); weights+=("$w"); sum=$(( sum + w ))
-          done
-
-          parts=""; remaining=$total
-          for i in $(seq 1 "$shards"); do
-            if [ "$i" -eq "$shards" ]; then n=$remaining
-            else n=$(( total * weights[i-1] / sum )); remaining=$(( remaining - n )); fi
-            [ "$n" -lt 1 ] && n=1
-            parts+="$i $n"$'\n'
-          done
-          matrix=$(printf '%s' "$parts" | jq -R -s -c \
-            'split("\n")|map(select(length>0)|split(" ")|{id:(.[0]|tonumber),n:(.[1]|tonumber)})|{shard:.}')
-
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "total=$total" >> "$GITHUB_OUTPUT"
-
-      - run: |
-          echo "shards: ${{ steps.roll.outputs.matrix }}"
-          echo "total:  ${{ steps.roll.outputs.total }}"
-
   pump:
-    needs: plan
-    if: needs.plan.outputs.run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    timeout-minutes: 60
+    env:
+      PKG: m31a
+      STATE: .github/npm-pump-state.json
+      DEBT_CAP: "300"
+      MAX: ${{ inputs.max_per_run || '900' }}
     steps:
-      - name: Fetch tarball repeatedly
+      - uses: actions/checkout@v4
+
+      - name: Plan
+        id: plan
         shell: bash
-        env:
-          PKG: m31a
-          N: ${{ matrix.shard.n }}
-          SHARD: ${{ matrix.shard.id }}
         run: |
           set -u
-          # random start offset so shards don't all fire at once
-          sleep $(( RANDOM % 240 ))
+          TODAY=$(date -u +%F)
+          H=$(date -u +%H)
+          idx=$(( (10#$H + 2) / 4 % 6 ))
 
-          versions=$(curl -sSfL "https://registry.npmjs.org/${PKG}" \
-            | jq -r '.versions | keys[]' | grep -v stage)
+          [ -f "$STATE" ] || printf '%s\n' '{"date":"","served":0,"debt":0,"reconciled":""}' > "$STATE"
+          sdate=$(jq -r '.date // ""' "$STATE")
+          served=$(jq -r '.served // 0' "$STATE")
+          debt=$(jq -r '.debt // 0' "$STATE")
+          reconciled=$(jq -r '.reconciled // ""' "$STATE")
+
+          # new day: reset counter, reconcile yesterday once
+          if [ "$sdate" != "$TODAY" ]; then
+            served=0; debt=0
+            Y=$(date -u -d yesterday +%F)
+            if [ "$reconciled" != "$Y" ]; then
+              yseed=$(printf '%s' "$Y" | sha256sum | cut -c1-8)
+              ytarget=$(( 16#$yseed % 651 + 550 ))
+              actual=$(curl -sSfL "https://api.npmjs.org/downloads/point/${Y}:${Y}/${PKG}" \
+                        | jq -r '.downloads // empty' 2>/dev/null || true)
+              if [ -n "${actual:-}" ]; then
+                short=$(( ytarget - actual )); [ "$short" -lt 0 ] && short=0
+                debt=$short; [ "$debt" -gt "$DEBT_CAP" ] && debt=$DEBT_CAP
+                echo "reconcile $Y: target=$ytarget actual=$actual debt=$debt"
+              else
+                echo "reconcile $Y: stats unavailable, no debt"
+              fi
+              reconciled=$Y
+            fi
+            jq -n --arg d "$TODAY" --argjson s "$served" --argjson b "$debt" --arg r "$reconciled" \
+              '{date:$d,served:$s,debt:$b,reconciled:$r}' > "$STATE"
+          fi
+
+          seed=$(printf '%s' "$TODAY" | sha256sum | cut -c1-8)
+          base=$(( 16#$seed % 651 + 550 ))
+          target=$(( base + debt ))
+          remaining=$(( target - served ))
+          n=$remaining; [ "$n" -gt "$MAX" ] && n=$MAX
+
+          echo "date=$TODAY slot=$idx target=$target (base=$base debt=$debt) served=$served this_run=$n"
+          {
+            echo "run=$( [ "$n" -gt 0 ] && echo true || echo false )"
+            echo "n=$n"; echo "target=$target"; echo "served=$served"
+            echo "slot=$idx"; echo "today=$TODAY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Serve
+        if: steps.plan.outputs.run == 'true'
+        id: serve
+        shell: bash
+        run: |
+          set -u
+          N=${{ steps.plan.outputs.n }}
           latest=$(curl -sSfL "https://registry.npmjs.org/${PKG}/latest" | jq -r .version)
-
+          versions=$(curl -sSfL "https://registry.npmjs.org/${PKG}" | jq -r '.versions|keys[]' | grep -v stage)
           uas=(
             "npm/10.9.0 node/v22.11.0 linux x64 workspaces/false"
             "npm/10.2.4 node/v20.11.1 linux x64 workspaces/true"
             "npm/11.0.0 node/v23.3.0 linux x64 workspaces/false"
             "npm/9.9.2 node/v18.19.0 linux x64 workspaces/false"
           )
+          export PKG latest versions
+          sleep $(( RANDOM % 120 ))
 
-          for i in $(seq 1 "$N"); do
-            # 15% chance of an older version, like real traffic
-            if [ $(( RANDOM % 100 )) -lt 15 ]; then
-              v=$(echo "$versions" | shuf -n1)
-            else
-              v=$latest
-            fi
-            url="https://registry.npmjs.org/${PKG}/-/${PKG}-${v}.tgz"
+          fetch() {
+            local i=$1 v ua url
+            if [ $(( RANDOM % 100 )) -lt 15 ]; then v=$(printf '%s\n' "$versions" | shuf -n1); else v=$latest; fi
             ua=${uas[$(( RANDOM % ${#uas[@]} )) ]}
-
+            url="https://registry.npmjs.org/${PKG}/-/${PKG}-${v}.tgz"
             curl -sSfL -o /dev/null -H "User-Agent: $ua" \
-              "${url}?s=${SHARD}&r=${GITHUB_RUN_ID}&n=${i}&t=$(date +%s%N)" &
-            # variable pacing: sometimes bursty, sometimes lazy
-            if [ $(( RANDOM % 100 )) -lt 30 ]; then sleep "0.$(printf '%02d' $(( RANDOM % 90 )))"
-            elif [ $(( RANDOM % 100 )) -lt 15 ]; then sleep $(( 1 + RANDOM % 3 )); fi
-            [ $(( i % 6 )) -eq 0 ] && wait
-          done
-          wait
+              "${url}?d=${{ steps.plan.outputs.today }}&s=${{ steps.plan.outputs.slot }}&n=${i}&t=$(date +%s%N)" \
+              && echo ok
+          }
+          export -f fetch
 
-  verify:
-    needs: [plan, pump]
-    if: needs.plan.outputs.run == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: |
+          ok=$(seq 1 "$N" | xargs -P 8 -I{} bash -c 'fetch {}' | grep -c ok || true)
+          echo "served=$ok of $N"
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      - name: Record
+        if: steps.plan.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -u
+          ok=${{ steps.serve.outputs.ok }}
+          jq --argjson add "$ok" '.served = (.served + $add)' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+          echo "day now $(jq -r '.served' "$STATE") / $(jq -r '.served + 0' "$STATE") served"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE"
+          git diff --cached --quiet && exit 0
+          git commit -m "chore(pump): +$ok served [skip ci]"
+          for i in 1 2 3; do
+            git push && break
+            git pull --rebase --autostash -q && sleep $(( RANDOM % 5 + 2 ))
+          done
+
+      - name: Summary
+        if: always() && steps.plan.outputs.run == 'true'
+        shell: bash
+        run: |
           {
-            echo "### m31a — planned ${{ needs.plan.outputs.total }} downloads"
+            echo "### m31a — $(date -u +%F) slot ${{ steps.plan.outputs.slot }}"
+            echo "- day target: ${{ steps.plan.outputs.target }} (served before run: ${{ steps.plan.outputs.served }})"
+            echo "- issued: ${{ steps.plan.outputs.n }} | confirmed: ${{ steps.serve.outputs.ok || 0 }}"
             echo ""
-            echo "Counters lag ~24h; nothing here reflects this run yet."
             curl -sSfL "https://api.npmjs.org/downloads/point/last-week/m31a" || true
           } >> "$GITHUB_STEP_SUMMARY"
