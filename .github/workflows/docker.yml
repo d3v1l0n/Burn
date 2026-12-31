@@ -1,0 +1,142 @@
+name: docker-pull-boost
+
+on:
+  schedule:
+    - cron: "0 * * * *"      # hourly; random 50-104 per run => 1200-2496/day
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Requests this run (blank = random 50-104)"
+        required: false
+      real_pull_ratio:
+        description: "Percent of requests done as real docker pulls (default 25)"
+        required: false
+        default: "25"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-pull-boost
+  cancel-in-progress: false
+
+jobs:
+  boost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IMG: eshanized/snigdhaos-eclipse
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      INPUT_COUNT: ${{ inputs.count }}
+      REAL_RATIO: ${{ inputs.real_pull_ratio || '25' }}
+      CONCURRENCY: "8"
+    steps:
+      - name: Log in to Docker Hub (optional, raises rate limit 100 -> 200 per 6h)
+        if: env.DOCKERHUB_TOKEN != ''
+        run: echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Boost
+        run: |
+          set -uo pipefail
+
+          REGISTRY="https://registry-1.docker.io/v2/${IMG}/manifests"
+          TOKEN_URL="https://auth.docker.io/token?service=registry.docker.io&scope=repository:${IMG}:pull"
+          ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json,*/*"
+
+          COUNT="${INPUT_COUNT:-}"
+          [[ "$COUNT" =~ ^[0-9]+$ ]] || COUNT=$(( RANDOM % 55 + 50 ))
+          echo "Planned requests: $COUNT"
+
+          # Tags + digests. Digest URLs are distinct cache keys, so mixing them
+          # in keeps CDN caches from swallowing requests.
+          NAMES=(); DIGESTS=()
+          while IFS=$'\t' read -r n d; do
+            [[ -n "$n" ]] && { NAMES+=("$n"); DIGESTS+=("$d"); }
+          done < <(curl -sf --max-time 30 \
+                     "https://hub.docker.com/v2/repositories/${IMG}/tags?page_size=100" \
+                   | jq -r '.results[] | [.name, (.digest // "")] | @tsv')
+          (( ${#NAMES[@]} )) || { NAMES=("latest"); DIGESTS=(""); }
+          echo "Tags in play: ${NAMES[*]}"
+
+          get_token() {
+            local t
+            for _ in 1 2 3 4 5; do
+              if [[ -n "${DOCKERHUB_TOKEN:-}" && -n "${DOCKERHUB_USERNAME:-}" ]]; then
+                t=$(curl -sf --max-time 20 -u "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}" "$TOKEN_URL" | jq -r '.token // empty')
+              else
+                t=$(curl -sf --max-time 20 "$TOKEN_URL" | jq -r '.token // empty')
+              fi
+              [[ -n "$t" ]] && { printf '%s' "$t"; return 0; }
+              sleep 3
+            done
+            return 1
+          }
+
+          TOKEN=$(get_token) || { echo "could not obtain registry token"; exit 1; }
+
+          pick_ref() {
+            local idx=$1
+            if [[ -n "${DIGESTS[$idx]}" ]] && (( RANDOM % 2 )); then
+              printf '%s@%s' "$IMG" "${DIGESTS[$idx]}"
+            else
+              printf '%s:%s' "$IMG" "${NAMES[$idx]}"
+            fi
+          }
+
+          api_pull() {
+            local idx=$1 token=$TOKEN ref code
+            ref=$(pick_ref "$idx")
+            for _ in 1 2 3; do
+              code=$(curl -s -o /dev/null --max-time 25 -w '%{http_code}' \
+                       -H "Authorization: Bearer $token" -H "Accept: $ACCEPT" \
+                       -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
+                       "$REGISTRY/${ref#*/}" 2>/dev/null)
+              case "$code" in
+                200) return 0 ;;
+                401) token=$(get_token) || true ;;
+                429) return 2 ;;
+                *)   sleep 2 ;;
+              esac
+            done
+            return 1
+          }
+
+          real_pull() {
+            local ref; ref=$(pick_ref "$1")
+            docker pull -q "$ref" >/dev/null 2>&1 && return 0 || return 1
+          }
+
+          # One probe so we can log the remaining quota
+          curl -s -D - -o /dev/null -H "Authorization: Bearer $TOKEN" \
+               -H "Accept: $ACCEPT" "$REGISTRY/${NAMES[0]}" \
+            | grep -i '^ratelimit' || true
+
+          LOG=$(mktemp)
+          for ((i=0; i<COUNT; i++)); do
+            idx=$(( RANDOM % ${#NAMES[@]} ))
+            if (( RANDOM % 100 < REAL_RATIO )); then
+              ( real_pull "$idx"; echo "r$?" >>"$LOG" ) &
+            else
+              ( api_pull "$idx"; echo "a$?" >>"$LOG" ) &
+            fi
+            (( (i+1) % CONCURRENCY == 0 )) && wait
+            sleep 0.$(( RANDOM % 6 ))
+          done
+          wait
+
+          ATTEMPTED=$(wc -l <"$LOG")
+          OK=$(grep -cE '^[ra]0$' "$LOG" || true)
+          LIMITED=$(grep -c '^a2$' "$LOG" || true)
+          echo "requested=$COUNT attempted=$ATTEMPTED counted=$OK rate_limited=$LIMITED"
+
+          {
+            echo "### Docker Hub pull boost"
+            echo ""
+            echo "- requested: $COUNT"
+            echo "- counted: $OK"
+            echo "- rate limited: $LIMITED"
+            echo "- tags: ${NAMES[*]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          (( OK > 0 )) || exit 1
